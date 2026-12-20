@@ -63,7 +63,7 @@ main.cal{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax
   <div class="fit" id="camWrap" hidden><canvas id="cv" width="1280" height="720"></canvas></div>
   <div class="fit" id="boardWrap"><svg id="board" viewBox="-205 -205 410 410" aria-label="Bersaglio: tocca un settore per segnare la freccetta"></svg></div>
   <div class="chip" id="chip" hidden><i></i><span id="chipT">Pronto</span></div>
-  <div class="calbar" id="calbar" hidden><span>Tutto il bersaglio deve stare nell'inquadratura. Trascina i punti gialli sul doppio 20, 6, 3 e 11 finché la griglia combacia.</span><button id="calCam">Cambia obiettivo</button><button class="pri" id="calOk">Fatto</button></div>
+  <div class="calbar" id="calbar" hidden><span>Tutto il bersaglio deve stare nell'inquadratura. Porta i punti gialli vicino al doppio 20, 6, 3 e 11, poi premi Allinea: la griglia si aggancia da sola agli anelli rossi e verdi.</span><button id="calCam">Cambia obiettivo</button><button id="calAlign">Allinea</button><button class="pri" id="calOk">Fatto</button></div>
   <div class="toast" id="toast" hidden></div>
   <div class="start" id="start">
     <h2>Punta il telefono sul bersaglio</h2>
@@ -150,7 +150,7 @@ main.cal{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax
   <label class="row">Rilevamento automatico <input type="checkbox" id="sAuto"></label>
   <label class="row">Annuncia i punti a voce <input type="checkbox" id="sVoice"></label>
   <label class="row">Mostra cosa vede il rilevamento <input type="checkbox" id="sDebug"></label>
-  <div class="acts"><button id="sCal">Ricalibra</button><button id="sRef">Aggiorna sfondo</button></div>
+  <div class="acts"><button id="sCal">Ricalibra</button><button id="sTip">Tara la punta</button><button id="sRef">Aggiorna sfondo</button></div>
   <p class="tip">Il rilevamento confronta il bersaglio prima e dopo ogni lancio: tieni il telefono fermo e la luce costante. Se conta freccette che non ci sono, abbassa la sensibilità; se ne perde, alzala. Dopo il terzo lancio stacca le freccette: il turno successivo parte da solo quando l'immagine torna ferma.</p>
 </div></div>
 
@@ -183,7 +183,7 @@ const spk=d=>!d.m?'fuori':d.s===25?(d.m===2?'centro':'venticinque'):(d.m===3?'tr
 
 /* ---------- stato ---------- */
 const KEY='freccette501.v1';
-const S={start:501,gs:501,turns:[],cal:null,prior:null,sens:3,voice:true,debug:false,auto:true};
+const S={start:501,gs:501,turns:[],cal:null,h0:20,sens:3,voice:true,debug:false,auto:true};
 try{const o=JSON.parse(localStorage.getItem(KEY)||'null');if(o&&typeof o==='object')Object.assign(S,o);}catch(e){}
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}}
 
@@ -371,6 +371,7 @@ $('sAuto').addEventListener('change',e=>{S.auto=e.target.checked;ref=prev=null;s
 $('sVoice').addEventListener('change',e=>{S.voice=e.target.checked;save();if(S.voice)say('Voce attiva');});
 $('sDebug').addEventListener('change',e=>{S.debug=e.target.checked;save();});
 $('sCal').addEventListener('click',()=>{$('set').hidden=true;if(camOn)startCal(true);else startCam();});
+$('sTip').addEventListener('click',()=>{$('set').hidden=true;if(!camOn){toast('Prima avvia la fotocamera');return;}startMeasure();});
 $('sRef').addEventListener('click',()=>{ref=prev=null;phase='throw';$('set').hidden=true;toast('Sfondo aggiornato');status();});
 
 /* ---------- bersaglio disegnato (segnatura a mano) ---------- */
@@ -402,7 +403,7 @@ $('board').addEventListener('click',e=>{
 });
 $('bMan').addEventListener('click',()=>{$('start').hidden=true;say('');});
 
-/* ---------- omografia ---------- */
+/* ---------- omografia e modello della fotocamera ---------- */
 function homog(s,d){
   const A=[],b=[];
   for(let i=0;i<4;i++){const[x,y]=s[i],[u,v]=d[i];
@@ -417,21 +418,58 @@ function homog(s,d){
   const h=b.map((v,i)=>v/A[i][i]);h.push(1);return h;
 }
 function ap(h,x,y){const w=h[6]*x+h[7]*y+h[8];return[(h[0]*x+h[1]*y+h[2])/w,(h[3]*x+h[4]*y+h[5])/w,w];}
+function inv3(m){
+  const[a,b,c,d,e,f,g,h,i]=m,A=e*i-f*h,B=-(d*i-f*g),C=d*h-e*g,D=a*A+b*B+c*C;
+  if(Math.abs(D)<1e-18)return null;
+  return[A/D,-(b*i-c*h)/D,(b*f-c*e)/D,B/D,(a*i-c*g)/D,-(a*f-c*d)/D,C/D,-(a*h-b*g)/D,(a*e-b*d)/D];
+}
 const BP=[[0,166],[166,0],[0,-166],[-166,0]];
+// Ricava fuoco, rotazione e posizione della fotocamera dall'omografia del bersaglio,
+// così si sa in che direzione "escono" le freccette nell'immagine.
+let CAM=null;
+function camModel(h){
+  const cxp=VW/2,cyp=VH/2,L=Math.max(VW,VH);
+  const c1=[VW*h[0]-cxp*h[6],VH*h[3]-cyp*h[6],h[6]],c2=[VW*h[1]-cxp*h[7],VH*h[4]-cyp*h[7],h[7]],c3=[VW*h[2]-cxp*h[8],VH*h[5]-cyp*h[8],h[8]];
+  const fs=[];
+  const d1=c1[2]*c2[2];if(Math.abs(d1)>1e-15){const f2=-(c1[0]*c2[0]+c1[1]*c2[1])/d1;if(f2>0)fs.push([Math.sqrt(f2),Math.abs(d1)]);}
+  const d2=c2[2]*c2[2]-c1[2]*c1[2];if(Math.abs(d2)>1e-15){const f2=(c1[0]*c1[0]+c1[1]*c1[1]-c2[0]*c2[0]-c2[1]*c2[1])/d2;if(f2>0)fs.push([Math.sqrt(f2),Math.abs(d2)]);}
+  const ok=fs.filter(a=>a[0]>.25*L&&a[0]<4*L);
+  const f=ok.length?ok.reduce((s,a)=>s+a[0]*a[1],0)/ok.reduce((s,a)=>s+a[1],0):.75*L;
+  const k=v=>[v[0]/f,v[1]/f,v[2]];
+  let r1=k(c1),r2=k(c2),t=k(c3),lam=2/(Math.hypot(...r1)+Math.hypot(...r2));
+  if(t[2]*lam<0)lam=-lam;
+  r1=r1.map(v=>v*lam);r2=r2.map(v=>v*lam);t=t.map(v=>v*lam);
+  let r3=[r1[1]*r2[2]-r1[2]*r2[1],r1[2]*r2[0]-r1[0]*r2[2],r1[0]*r2[1]-r1[1]*r2[0]];
+  const n3=Math.hypot(...r3);r3=r3.map(v=>v/n3);
+  return{f,cx:cxp,cy:cyp,r1,r2,r3,t,est:ok.length>0};
+}
+function proj(M,X,Y,Z){
+  const x=X*M.r1[0]+Y*M.r2[0]+Z*M.r3[0]+M.t[0],y=X*M.r1[1]+Y*M.r2[1]+Z*M.r3[1]+M.t[1],z=X*M.r1[2]+Y*M.r2[2]+Z*M.r3[2]+M.t[2];
+  return[M.f*x/z+M.cx,M.f*y/z+M.cy,z];
+}
+function hz(M,Z){
+  const c3=[Z*M.r3[0]+M.t[0],Z*M.r3[1]+M.t[1],Z*M.r3[2]+M.t[2]];
+  const col=v=>[M.f*v[0]+M.cx*v[2],M.f*v[1]+M.cy*v[2],v[2]];
+  const a=col(M.r1),b=col(M.r2),c=col(c3);
+  return[a[0],b[0],c[0],a[1],b[1],c[1],a[2],b[2],c[2]];
+}
+function lift(M,u,v,Z){const m=inv3(hz(M,Z));if(!m)return null;const p=ap(m,u,v);return p[2]>0?[p[0],p[1]]:null;}
+function outDir(M,X,Y){const a=proj(M,X,Y,0),b=proj(M,X,Y,40),dx=b[0]-a[0],dy=b[1]-a[1],m=Math.hypot(dx,dy)||1;return[dx/m,dy/m];}
 
 /* ---------- fotocamera ---------- */
 const video=$('vid'),cv=$('cv'),cx=cv.getContext('2d');
 let stream=null,camOn=false,VW=1280,VH=720;
-let PW=400,PH=225;const pcv=document.createElement('canvas');const pctx=pcv.getContext('2d',{willReadFrequently:true});
+let PW=400,PH=300,SC=1,CR={x:0,y:0,w:1,h:1};const pcv=document.createElement('canvas');const pctx=pcv.getContext('2d',{willReadFrequently:true});
 let prev=null,ref=null,stable=0,settleUntil=0,roi=null,rpx=100,Hb=null,Hi=null,lastBlob=null,moving=false;
 let calibrating=false,drag=-1,dragFrom=null,wake=null;
+const UU=()=>Math.min(VW,VH);
 
 async function lockScreen(){try{if('wakeLock' in navigator&&document.visibilityState==='visible')wake=await navigator.wakeLock.request('screen');}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(camOn&&document.visibilityState==='visible')lockScreen();});
 
 async function openStream(){
   if(stream)stream.getTracks().forEach(t=>t.stop());
-  const v={width:{ideal:1280},height:{ideal:720}};
+  const v={width:{ideal:1920},height:{ideal:1080}};
   if(S.camId)v.deviceId={exact:S.camId};else v.facingMode={ideal:'environment'};
   try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:v});}
   catch(e){if(!S.camId)throw e;S.camId=null;save();return openStream();}
@@ -441,7 +479,6 @@ async function openStream(){
   try{await video.play();}catch(e){}
   VW=video.videoWidth;VH=video.videoHeight;
   cv.width=VW;cv.height=VH;
-  PW=Math.min(640,VW);PH=Math.round(PW*VH/VW);pcv.width=PW;pcv.height=PH;
   prev=ref=null;
 }
 async function cycleCam(){
@@ -493,33 +530,104 @@ function startCal(keep){
   $('calbar').hidden=false;$('main').classList.add('cal');fitCal();status();
 }
 function computeCal(){
-  roi=null;Hb=Hi=null;
+  roi=null;Hi=null;CAM=null;
   if(!S.cal)return;
   Hb=homog(BP,S.cal);Hi=homog(S.cal,BP);
   if(!Hb||!Hi)return;
-  const P=S.cal.map(p=>[p[0]*PW,p[1]*PH]);
-  const mx=P.reduce((a,p)=>a+p[0],0)/4,my=P.reduce((a,p)=>a+p[1],0)/4;
-  rpx=P.reduce((a,p)=>a+Math.hypot(p[0]-mx,p[1]-my),0)/4;
-  const w0=ap(Hi,mx/PW,my/PH)[2];
+  const M=CAM=camModel(Hb);
+  // ritaglio: solo la zona del bersaglio (più le freccette che sporgono), a piena risoluzione
+  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+  const add=p=>{if(!p||p[2]<=0)return;x0=Math.min(x0,p[0]);y0=Math.min(y0,p[1]);x1=Math.max(x1,p[0]);y1=Math.max(y1,p[1]);};
+  for(let i=0;i<48;i++){const a=i/48*2*Math.PI,c=Math.cos(a),s=Math.sin(a);add(proj(M,235*c,235*s,0));add(proj(M,172*c,172*s,160));}
+  x0=Math.max(0,Math.floor(x0-8));y0=Math.max(0,Math.floor(y0-8));x1=Math.min(VW,Math.ceil(x1+8));y1=Math.min(VH,Math.ceil(y1+8));
+  if(x1-x0<20||y1-y0<20)return;
+  CR={x:x0,y:y0,w:x1-x0,h:y1-y0};
+  SC=Math.min(1,900/Math.max(CR.w,CR.h));
+  PW=Math.max(8,Math.round(CR.w*SC));PH=Math.max(8,Math.round(CR.h*SC));pcv.width=PW;pcv.height=PH;
+  const o=proj(M,0,0,0);let s=0;
+  for(let i=0;i<8;i++){const a=i/8*2*Math.PI,p=proj(M,166*Math.cos(a),166*Math.sin(a),0);s+=Math.hypot(p[0]-o[0],p[1]-o[1]);}
+  rpx=s/8*SC;
+  const inv=[0,50,100,150].map(Z=>[Z,inv3(hz(M,Z))]).filter(a=>a[1]);
   const idx=[];
   for(let y=0;y<PH;y++)for(let x=0;x<PW;x++){
-    const b=ap(Hi,(x+.5)/PW,(y+.5)/PH);
-    if(b[2]*w0<=0)continue;
-    if(b[0]*b[0]+b[1]*b[1]<=260*260)idx.push(y*PW+x);
+    const u=CR.x+(x+.5)/SC,v=CR.y+(y+.5)/SC;
+    for(const[Z,m]of inv){const b=ap(m,u,v);if(b[2]>0&&b[0]*b[0]+b[1]*b[1]<=(Z?178*178:240*240)){idx.push(y*PW+x);break;}}
   }
   roi=Int32Array.from(idx);prev=ref=null;
 }
+// Allineamento automatico: sposta i 4 punti finché gli anelli rossi e verdi
+// della griglia cadono sui doppi e sui tripli rossi e verdi veri.
+const SMP=[];
+for(let i=0;i<20;i++){
+  const c=90-i*18,e=i%2?2:1;
+  for(let k=-2;k<=2;k++){
+    const a=(c+k*3.2)*Math.PI/180,co=Math.cos(a),si=Math.sin(a);
+    for(const r of[163.5,166,168.5,100.5,103,105.5])SMP.push([r*co,r*si,e]);
+    for(const r of[93,113,156,177])SMP.push([r*co,r*si,3]);
+  }
+}
+for(let a=0;a<360;a+=30){const t=a*Math.PI/180;SMP.push([11.5*Math.cos(t),11.5*Math.sin(t),2]);}
+SMP.push([0,0,1]);
+function alignCal(){
+  if(!camOn||video.readyState<2||!S.cal)return null;
+  const s=Math.min(1,1100/Math.max(VW,VH)),W=Math.round(VW*s),H=Math.round(VH*s);
+  const c=document.createElement('canvas');c.width=W;c.height=H;const g=c.getContext('2d',{willReadFrequently:true});
+  g.drawImage(video,0,0,W,H);const d=g.getImageData(0,0,W,H).data;
+  const C=new Uint8Array(W*H);
+  for(let i=0,j=0;i<W*H;i++,j+=4){const r=d[j],gg=d[j+1],b=d[j+2];
+    if(r>70&&r>gg*1.45&&r>b*1.3)C[i]=1;else if(gg>60&&gg>r*1.15&&gg>b*1.02)C[i]=2;}
+  let D=C;
+  for(let it=0;it<3;it++){const E=D.slice();for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x;if(!E[i])E[i]=D[i-1]||D[i+1]||D[i-W]||D[i+W];}D=E;}
+  const score=(P,map)=>{
+    const h=homog(BP,P);if(!h)return -1e9;let v=0;
+    for(const[X,Y,e]of SMP){const p=ap(h,X,Y);if(p[2]<=0){v-=1;continue;}
+      const x=p[0]*W|0,y=p[1]*H|0;if(x<0||y<0||x>=W||y>=H){v-=.5;continue;}
+      const k=map[y*W+x];if(e<3)v+=k===e?1:k?-1:0;else if(k)v-=1;}
+    return v;
+  };
+  const move=(P,m,st)=>{
+    const Q=P.map(p=>p.slice());
+    if(m<8){Q[m>>1][m&1]+=st;return Q;}
+    if(m===8){Q.forEach(p=>p[0]+=st);return Q;}
+    if(m===9){Q.forEach(p=>p[1]+=st);return Q;}
+    const mx=Q.reduce((a,p)=>a+p[0],0)/4,my=Q.reduce((a,p)=>a+p[1],0)/4;
+    return Q.map(p=>{let dx=(p[0]-mx)*VW,dy=(p[1]-my)*VH;
+      if(m===10){dx*=1+st*2;dy*=1+st*2;}else{const a=st*2,c=Math.cos(a),s=Math.sin(a);[dx,dy]=[dx*c-dy*s,dx*s+dy*c];}
+      return[mx+dx/VW,my+dy/VH];});
+  };
+  let P=S.cal.map(p=>p.slice());
+  for(const[st,map]of[[.02,D],[.01,D],[.005,D],[.005,C],[.0025,C],[.0012,C],[.0006,C],[.0003,C]]){
+    let best=score(P,map);
+    for(let pass=0;pass<10;pass++){
+      let imp=false;
+      for(let m=0;m<12;m++)for(const sg of[1,-1]){const Q=move(P,m,st*sg),v=score(Q,map);if(v>best){best=v;P=Q;imp=true;}}
+      if(!imp)break;
+    }
+  }
+  const h=homog(BP,P);let hit=0,tot=0;
+  for(const[X,Y,e]of SMP){if(e>2)continue;tot++;const p=ap(h,X,Y),x=p[0]*W|0,y=p[1]*H|0;if(x>=0&&y>=0&&x<W&&y<H&&C[y*W+x]===e)hit++;}
+  S.cal=P;Hb=h;
+  return hit/tot;
+}
+function alignToast(q){
+  if(q==null)return;
+  const p=Math.round(q*100);
+  toast(q>=.6?'Griglia allineata: anelli combacianti al '+p+'%':'Allineamento incerto ('+p+'%): sistema i punti a mano e riprova');
+}
+$('calAlign').addEventListener('click',()=>{alignToast(alignCal());});
 $('calOk').addEventListener('click',()=>{
+  const q=alignCal();
   calibrating=false;$('calbar').hidden=true;$('main').classList.remove('cal');fitCal();
-  S.prior=null;computeCal();save();
+  computeCal();save();
   if(!roi||!roi.length){toast('Calibrazione non valida: riprova');startCal(true);return;}
-  phase='throw';toast('Calibrato! Lancia quando vuoi');say('Pronto');status();
+  phase='throw';status();alignToast(q);
+  setTimeout(()=>ask('Taratura della punta','Per la massima precisione pianta a mano una freccetta esattamente al centro del bull: l\'app misura quanto sporge la parte visibile della punta.','Taro ora',startMeasure,'Più tardi'),900);
 });
 function normPt(e){const r=cv.getBoundingClientRect();return[(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height];}
 cv.addEventListener('pointerdown',e=>{
   if(!calibrating)return;
-  const p=normPt(e);let best=-1,bd=.1;
-  S.cal.forEach((q,i)=>{const d=Math.hypot((q[0]-p[0])*VW,(q[1]-p[1])*VH)/VH;if(d<bd){bd=d;best=i;}});
+  const p=normPt(e);let best=-1,bd=.12;
+  S.cal.forEach((q,i)=>{const d=Math.hypot((q[0]-p[0])*VW,(q[1]-p[1])*VH)/UU();if(d<bd){bd=d;best=i;}});
   if(best<0)return;
   drag=best;dragFrom={p,q:S.cal[best].slice()};
   try{cv.setPointerCapture(e.pointerId);}catch(x){}
@@ -532,15 +640,22 @@ cv.addEventListener('pointermove',e=>{
   Hb=homog(BP,S.cal);
 });
 for(const t of['pointerup','pointercancel'])cv.addEventListener(t,()=>{drag=-1;});
+function startMeasure(){
+  if(!CAM){toast('Prima calibra la griglia');return;}
+  phase='measure';ref=prev=null;status();
+  toast('Pianta a mano una freccetta al centro del bull');say('Pianta una freccetta al centro');
+}
 
 /* ---------- elaborazione immagine ---------- */
 const SENS=[[40,1.6],[32,1.3],[25,1],[19,.75],[14,.55]];
+// Due canali: luminosità (Y) e rosso-verde (C). Con il solo bianco e nero un fusto grigio
+// sopra l'anello rosso quasi sparisce; con il colore si vede bene.
 function grab(){
-  pctx.drawImage(video,0,0,PW,PH);
-  const d=pctx.getImageData(0,0,PW,PH).data,n=PW*PH,g=new Float32Array(n),t=new Float32Array(n);
-  for(let i=0,j=0;i<n;i++,j+=4)t[i]=d[j]*.3+d[j+1]*.59+d[j+2]*.11;
-  for(let y=0;y<PH;y++){const o=y*PW;g[o]=t[o];g[o+PW-1]=t[o+PW-1];for(let x=1;x<PW-1;x++)g[o+x]=(t[o+x-1]+t[o+x]+t[o+x+1])/3;}
-  for(let y=1;y<PH-1;y++){const o=y*PW;for(let x=0;x<PW;x++)t[o+x]=(g[o+x-PW]+g[o+x]+g[o+x+PW])/3;}
+  pctx.drawImage(video,CR.x,CR.y,CR.w,CR.h,0,0,PW,PH);
+  const d=pctx.getImageData(0,0,PW,PH).data,n=PW*PH,t=new Float32Array(2*n),g=new Float32Array(2*n);
+  for(let i=0,j=0;i<n;i++,j+=4){t[i]=d[j]*.3+d[j+1]*.59+d[j+2]*.11;t[n+i]=d[j]-d[j+1];}
+  for(let c=0;c<2*n;c+=n)for(let y=0;y<PH;y++){const o=c+y*PW;g[o]=t[o];g[o+PW-1]=t[o+PW-1];for(let x=1;x<PW-1;x++)g[o+x]=(t[o+x-1]+t[o+x]+t[o+x+1])/3;}
+  for(let c=0;c<2*n;c+=n)for(let y=1;y<PH-1;y++){const o=c+y*PW;for(let x=0;x<PW;x++)t[o+x]=(g[o+x-PW]+g[o+x]+g[o+x+PW])/3;}
   return t;
 }
 function blobs(ch,minA){
@@ -573,37 +688,69 @@ function group(cs,gap){
   const m=new Map();cs.forEach((px,i)=>{const r=f(i);if(!m.has(r))m.set(r,[]);m.get(r).push(...px);});
   return[...m.values()].sort((p,q)=>q.length-p.length);
 }
+// Unisce i pezzi che stanno sulla stessa retta della freccetta (es. fusto e aletta separati
+// da un'asta scura invisibile sul nero), usando la direzione data dalla prospettiva.
+function alongMerge(cs){
+  const C=cs.map(px=>{let x=0,y=0;for(const i of px){x+=i%PW;y+=i/PW|0;}return[x/px.length,y/px.length];});
+  const used=new Array(cs.length).fill(false),out=[];
+  for(let a=0;a<cs.length;a++){
+    if(used[a])continue;used[a]=true;let px=cs[a];
+    const u=CR.x+(C[a][0]+.5)/SC,v=CR.y+(C[a][1]+.5)/SC,b=lift(CAM,u,v,60);
+    if(b){
+      const o=outDir(CAM,b[0],b[1]);
+      for(let j=a+1;j<cs.length;j++){
+        if(used[j])continue;
+        const dx=C[j][0]-C[a][0],dy=C[j][1]-C[a][1],al=Math.abs(dx*o[0]+dy*o[1]),pe=Math.abs(-dx*o[1]+dy*o[0]);
+        if(pe<Math.max(8,rpx*.07)&&al<rpx*.9){used[j]=true;px=px.concat(cs[j]);}
+      }
+    }
+    out.push(px);
+  }
+  return out.sort((p,q)=>q.length-p.length);
+}
+// Trova la punta: la freccetta esce dal bersaglio perpendicolare, quindi nell'immagine
+// va dalla punta verso la direzione "uscente" calcolata dal modello della fotocamera.
+// La punta è l'estremo del blob dalla parte opposta, lungo l'asse della freccetta.
 function tipOf(px){
-  const n=px.length;let mx=0,my=0;
-  for(const i of px){mx+=i%PW;my+=(i/PW|0);}mx/=n;my/=n;
+  const n=px.length,iS=1/SC,X=new Float32Array(n),Y=new Float32Array(n);
+  let mx=0,my=0;
+  for(let k=0;k<n;k++){const i=px[k];X[k]=CR.x+(i%PW+.5)*iS;Y[k]=CR.y+((i/PW|0)+.5)*iS;mx+=X[k];my+=Y[k];}
+  mx/=n;my/=n;
   let sxx=0,syy=0,sxy=0;
-  for(const i of px){const dx=i%PW-mx,dy=(i/PW|0)-my;sxx+=dx*dx;syy+=dy*dy;sxy+=dx*dy;}
+  for(let k=0;k<n;k++){const dx=X[k]-mx,dy=Y[k]-my;sxx+=dx*dx;syy+=dy*dy;sxy+=dx*dy;}
   sxx/=n;syy/=n;sxy/=n;
   const tr=sxx+syy,det=sxx*syy-sxy*sxy,disc=Math.sqrt(Math.max(0,tr*tr/4-det));
-  const l1=tr/2+disc,l2=Math.max(tr/2-disc,.25);
-  if(Math.sqrt(l1/l2)<1.6)return null;
-  const th=.5*Math.atan2(2*sxy,sxx-syy),ux=Math.cos(th),uy=Math.sin(th);
-  let tmin=1e9,tmax=-1e9;const T=new Float32Array(n);
-  px.forEach((i,k)=>{const t=(i%PW-mx)*ux+((i/PW|0)-my)*uy;T[k]=t;if(t<tmin)tmin=t;if(t>tmax)tmax=t;});
-  const L=tmax-tmin;if(L<4)return null;
-  const q=L*.3;let a=0,b=0;
-  for(const t of T){if(t<tmin+q)a++;else if(t>tmax-q)b++;}
-  let atMin=a<=b;const ratio=Math.max(a,b)/Math.max(1,Math.min(a,b));
-  const pr=S.prior;
-  if(ratio<1.35&&pr)atMin=ux*pr[0]+uy*pr[1]>0;
-  else if(ratio>=1.6){
-    const dx=atMin?ux:-ux,dy=atMin?uy:-uy;
-    let nx=pr?pr[0]*.7+dx*.3:dx,ny=pr?pr[1]*.7+dy*.3:dy;const m=Math.hypot(nx,ny)||1;
-    S.prior=[nx/m,ny/m];
-  }
-  const e=Math.max(1.5,L*.06);let sx=0,sy=0,c=0;
-  px.forEach((i,k)=>{const t=T[k];if(atMin?t<tmin+e:t>tmax-e){sx+=i%PW;sy+=(i/PW|0);c++;}});
-  if(!c)return null;
-  const ex=sx/c,ey=sy/c,tc=(ex-mx)*ux+(ey-my)*uy,sh=1.3*PW/400,te=atMin?tmin+sh:tmax-sh;
-  return{x:ex+(te-tc)*ux+.5,y:ey+(te-tc)*uy+.5,px,ratio};
+  const el=Math.sqrt((tr/2+disc)/Math.max(tr/2-disc,.25*iS*iS));
+  const th=.5*Math.atan2(2*sxy,sxx-syy);let ux=Math.cos(th),uy=Math.sin(th);
+  const b0=lift(CAM,mx,my,60),o=b0?outDir(CAM,b0[0],b0[1]):[ux,uy];
+  let dot=ux*o[0]+uy*o[1];if(dot<0){ux=-ux;uy=-uy;dot=-dot;}
+  if(el<1.5||dot<.82){ux=o[0];uy=o[1];}
+  else if(dot<.97){ux+=o[0];uy+=o[1];const m=Math.hypot(ux,uy);ux/=m;uy/=m;}
+  const vx=-uy,vy=ux,T=new Float32Array(n),Wp=new Float32Array(n);let tmin=1e9,tmax=-1e9;
+  for(let k=0;k<n;k++){const dx=X[k]-mx,dy=Y[k]-my;T[k]=dx*ux+dy*uy;Wp[k]=dx*vx+dy*vy;if(T[k]>tmax)tmax=T[k];if(T[k]<tmin)tmin=T[k];}
+  const L=tmax-tmin;if(L<6*iS)return null;
+  let sd=0;for(let k=0;k<n;k++)sd+=Wp[k]*Wp[k];sd=Math.sqrt(sd/n);
+  if(L<1.5*3.3*sd)return null;
+  // l'aletta può stare fuori asse: la retta si centra sulla parte anteriore (fusto)
+  const fr=[];for(let k=0;k<n;k++)if(T[k]<tmin+L*.4)fr.push(Wp[k]);
+  fr.sort((a,b)=>a-b);const w0=fr.length?fr[fr.length>>1]:0;
+  for(let k=0;k<n;k++)Wp[k]-=w0;
+  const band=Math.max(4*iS,L*.06);let bmin=1e9;
+  for(let k=0;k<n;k++)if(Math.abs(Wp[k])<=band&&T[k]<bmin)bmin=T[k];
+  if(bmin>1e8)return null;
+  // profilo di larghezza lungo l'asse: la punta d'acciaio è sottile e si vede solo a tratti,
+  // il fusto è largo e si vede sempre. Si prende l'inizio del fusto.
+  const nb=Math.ceil((tmax-bmin)/iS)+3,cnt=new Float32Array(nb),sw=new Float32Array(nb);
+  for(let k=0;k<n;k++)if(Math.abs(Wp[k])<=band&&T[k]>=bmin){const b=(T[k]-bmin)/iS|0;cnt[b]++;sw[b]+=Wp[k];}
+  const lim=Math.max(4,Math.round(nb*.45)),arr=Array.from(cnt.slice(0,lim)).filter(v=>v>0).sort((a,b)=>a-b);
+  const thr=Math.max(2,(arr[Math.floor(arr.length*.75)]||2)*.7);
+  let fb=0;
+  for(let b=0;b<lim;b++)if(cnt[b]>=thr&&cnt[b+1]>=thr&&cnt[b+2]>=thr){fb=b;break;}
+  const te=bmin+(fb+.5)*iS,cw=cnt[fb]+cnt[fb+1]+cnt[fb+2],w=w0+(cw?(sw[fb]+sw[fb+1]+sw[fb+2])/cw:0);
+  return{x:mx+ux*te+vx*w,y:my+uy*te+vy*w,px,ax:[ux,uy],L};
 }
 function proc(){
-  if(!camOn||!roi||calibrating||!S.auto||video.readyState<2)return;
+  if(!camOn||!roi||!CAM||calibrating||!S.auto||video.readyState<2)return;
   const g=grab(),now=performance.now();
   if(!prev||!ref){prev=g;ref=g;stable=0;return;}
   const[T,f]=SENS[S.sens-1]||SENS[2];
@@ -617,22 +764,36 @@ function proc(){
   if(phase==='settle'){ref=g;if(now>settleUntil){phase='throw';status();}return;}
   let sg=0,sr=0;for(const i of roi){sg+=g[i];sr+=ref[i];}
   const k=sr?sg/sr:1,ch=new Uint8Array(PW*PH);let n=0;
-  for(const i of roi)if(Math.abs(g[i]-ref[i]*k)>T){ch[i]=1;n++;}
+  const NN=PW*PH;
+  for(const i of roi)if(Math.abs(g[i]-ref[i]*k)>T||Math.abs(g[NN+i]-ref[NN+i]*k)*.6>T){ch[i]=1;n++;}
   if(n<minA){ref=g;return;}
   if(phase==='removal'){ref=g;phase='settle';settleUntil=now+1500;status();render();return;}
   if(n>maxA){ref=g;toast('Scena cambiata: sfondo aggiornato');return;}
-  const comps=group(blobs(ch,minA/3),rpx*.3).filter(c=>c.length>=minA);
+  const comps=alongMerge(group(blobs(ch,minA/3),rpx*.3)).filter(c=>c.length>=minA);
   ref=g;
+  if(phase==='measure'){
+    const t=comps.length&&tipOf(comps[0]);
+    if(!t){toast('Freccetta non vista: riprova a piantarla');return;}
+    let best=0,bd=1e9;
+    for(let h=-15;h<=80;h+=.5){const p=proj(CAM,0,0,h),d=Math.hypot(p[0]-t.x,p[1]-t.y);if(d<bd){bd=d;best=h;}}
+    const p0=proj(CAM,0,0,0),p1=proj(CAM,10,0,0),mm=10/Math.hypot(p1[0]-p0[0],p1[1]-p0[1]);
+    S.h0=best;save();
+    lastBlob={px:t.px,tip:[t.x,t.y],ax:t.ax,L:t.L,until:now+4000};
+    const err=bd*mm;
+    toast('Punta tarata: fusto a '+best.toFixed(0)+' mm dal bersaglio, scarto '+err.toFixed(1)+' mm'+(err>5?' · ricalibra la griglia':'')+'. Togli la freccetta.');
+    say('Punta tarata');phase='removal';status();render();return;
+  }
   let shown=null;
   for(let ci=0;ci<comps.length;ci++){
     const c=comps[ci];
     if(ci>0&&c.length<comps[0].length*.5)break;
     if(replay().over||dartsLeft()<=0||phase!=='throw')break;
     const t=tipOf(c);if(!t)continue;
-    const nx=t.x/PW,ny=t.y/PH,b=ap(Hi,nx,ny),sc=scoreAt(b[0],b[1]);
-    const d={s:sc.s,m:sc.m,a:1,ip:[+nx.toFixed(4),+ny.toFixed(4)]};
+    const b=lift(CAM,t.x,t.y,S.h0);if(!b)continue;
+    const sc=scoreAt(b[0],b[1]),q=proj(CAM,b[0],b[1],0);
+    const d={s:sc.s,m:sc.m,a:1,ip:[+(q[0]/VW).toFixed(4),+(q[1]/VH).toFixed(4)]};
     addDart(d);shown=shown||d;
-    lastBlob={px:t.px,tip:[t.x,t.y],until:now+2500};
+    lastBlob={px:t.px,tip:[t.x,t.y],ax:t.ax,L:t.L,until:now+2500};
   }
   if(shown)toast(lab(shown)+' rilevata · tocca la freccetta per correggere');
   else if(S.debug&&comps[0])lastBlob={px:comps[0],tip:null,until:now+2500};
@@ -647,6 +808,7 @@ function status(){
   const G=replay();let t='Pronto · lancia',c='';
   if(calibrating){t='Calibrazione';c='wait';}
   else if(!S.cal||!roi){t='Da calibrare';c='wait';}
+  else if(phase==='measure'){t='Pianta una freccetta al centro';c='wait';}
   else if(!S.auto){t='Rilevamento in pausa';c='wait';}
   else if(G.over){t='Partita chiusa';c='wait';}
   else if(moving){t='Movimento…';c='mv';}
@@ -670,23 +832,23 @@ function wire(alpha,lw){
     if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.stroke();}
   }
   if(calibrating){
-    cx.fillStyle='#ffd23f';cx.font=`700 ${Math.round(VH*.035)}px "Barlow Condensed",sans-serif`;cx.textAlign='center';cx.textBaseline='middle';
+    cx.fillStyle='#ffd23f';cx.font=`700 ${Math.round(UU()*.035)}px "Barlow Condensed",sans-serif`;cx.textAlign='center';cx.textBaseline='middle';
     SECT.forEach((n,i)=>{const a=(90-i*18)*Math.PI/180,p=bp(190*Math.cos(a),190*Math.sin(a));if(p)cx.fillText(n,p[0],p[1]);});
   }
   cx.restore();
 }
 function handles(){
-  const r=VH*.022,names=['20','6','3','11'];
-  cx.save();cx.font=`700 ${Math.round(VH*.035)}px "Barlow Condensed",sans-serif`;cx.textAlign='center';cx.textBaseline='middle';
+  const r=UU()*.022,names=['20','6','3','11'];
+  cx.save();cx.font=`700 ${Math.round(UU()*.035)}px "Barlow Condensed",sans-serif`;cx.textAlign='center';cx.textBaseline='middle';
   S.cal.forEach((p,i)=>{
     const x=p[0]*VW,y=p[1]*VH;
     cx.beginPath();cx.arc(x,y,i===drag?r*1.4:r,0,Math.PI*2);cx.fillStyle='rgba(255,210,63,.35)';cx.fill();
-    cx.lineWidth=VH*.004;cx.strokeStyle='#ffd23f';cx.stroke();
+    cx.lineWidth=UU()*.004;cx.strokeStyle='#ffd23f';cx.stroke();
     cx.beginPath();cx.moveTo(x-r*.5,y);cx.lineTo(x+r*.5,y);cx.moveTo(x,y-r*.5);cx.lineTo(x,y+r*.5);cx.stroke();
     cx.fillStyle='#111';cx.fillRect(x+r*1.1,y-r*1.6,r*2.2,r*1.4);cx.fillStyle='#ffd23f';cx.fillText(names[i],x+r*2.2,y-r*.9);
   });
   if(drag>=0){
-    const p=S.cal[drag],x=p[0]*VW,y=p[1]*VH,L=VH*.42,s=L/4,lx=p[0]<.5?VW-L-12:12,ly=12;
+    const p=S.cal[drag],x=p[0]*VW,y=p[1]*VH,L=UU()*.42,s=L/4,lx=p[0]<.5?VW-L-12:12,ly=12;
     cx.save();cx.beginPath();cx.rect(lx,ly,L,L);cx.clip();
     cx.drawImage(video,x-s/2,y-s/2,s,s,lx,ly,L,L);
     cx.strokeStyle='#ffd23f';cx.lineWidth=2;cx.beginPath();cx.moveTo(lx+L/2,ly);cx.lineTo(lx+L/2,ly+L);cx.moveTo(lx,ly+L/2);cx.lineTo(lx+L,ly+L/2);cx.stroke();
@@ -696,10 +858,10 @@ function handles(){
 }
 function markers(){
   const t=S.turns.at(-1);if(!t)return;
-  const r=VH*.014;cx.save();cx.font=`700 ${Math.round(VH*.04)}px "Barlow Condensed",sans-serif`;cx.textBaseline='middle';
+  const r=UU()*.014;cx.save();cx.font=`700 ${Math.round(UU()*.04)}px "Barlow Condensed",sans-serif`;cx.textBaseline='middle';
   t.forEach(d=>{
     if(!d.ip)return;const x=d.ip[0]*VW,y=d.ip[1]*VH;
-    cx.beginPath();cx.arc(x,y,r,0,Math.PI*2);cx.fillStyle='#d7262e';cx.fill();cx.lineWidth=VH*.004;cx.strokeStyle='#fff';cx.stroke();
+    cx.beginPath();cx.arc(x,y,r,0,Math.PI*2);cx.fillStyle='#d7262e';cx.fill();cx.lineWidth=UU()*.004;cx.strokeStyle='#fff';cx.stroke();
     const s=lab(d),w=cx.measureText(s).width;
     cx.fillStyle='rgba(0,0,0,.7)';cx.fillRect(x+r*1.4,y-r*1.4,w+r*1.2,r*2.8);cx.fillStyle='#fff';cx.fillText(s,x+r*2,y);
   });
@@ -707,16 +869,18 @@ function markers(){
 }
 function debugBlob(){
   if(!S.debug||!lastBlob||performance.now()>lastBlob.until)return;
-  const sx=VW/PW,sy=VH/PH;cx.save();cx.fillStyle='rgba(255,0,200,.55)';
-  for(const i of lastBlob.px)cx.fillRect((i%PW)*sx,(i/PW|0)*sy,sx,sy);
-  if(lastBlob.tip){cx.strokeStyle='#ffd23f';cx.lineWidth=3;cx.beginPath();cx.arc(lastBlob.tip[0]*sx,lastBlob.tip[1]*sy,VH*.025,0,Math.PI*2);cx.stroke();}
+  const s=1/SC;cx.save();cx.fillStyle='rgba(255,0,200,.55)';
+  for(const i of lastBlob.px)cx.fillRect(CR.x+(i%PW)*s,CR.y+(i/PW|0)*s,s,s);
+  cx.strokeStyle='rgba(255,255,255,.5)';cx.lineWidth=2;cx.strokeRect(CR.x,CR.y,CR.w,CR.h);
+  if(lastBlob.tip){const[x,y]=lastBlob.tip;cx.strokeStyle='#ffd23f';cx.lineWidth=3;cx.beginPath();cx.arc(x,y,UU()*.02,0,Math.PI*2);cx.stroke();
+    if(lastBlob.ax){cx.beginPath();cx.moveTo(x,y);cx.lineTo(x+lastBlob.ax[0]*lastBlob.L,y+lastBlob.ax[1]*lastBlob.L);cx.stroke();}}
   cx.restore();
 }
 function frame(){
   requestAnimationFrame(frame);
   if(!camOn||video.readyState<2)return;
   cx.drawImage(video,0,0,VW,VH);
-  if(Hb)wire(calibrating?1:.45,Math.max(1.5,VW/550));
+  if(Hb)wire(calibrating?1:.45,Math.max(1.5,UU()/400));
   debugBlob();
   if(!calibrating)markers();
   if(calibrating)handles();
