@@ -53,16 +53,17 @@ main{flex:1;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr)}
 .start .err{color:#ff9a9a}
 .start div{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
 .calbar{position:absolute;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:8px 10px;background:rgba(0,0,0,.72);color:#fff;font-size:14px}
-.calbar span{flex:1}
+.calbar{flex-wrap:wrap}.calbar button:not(.pri){background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.5)}.calbar span{flex:1 1 220px}
+main.cal{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax(0,1fr)!important}main.cal .side{display:none}main.cal .stage{height:auto}
 @media (orientation:landscape) and (min-width:560px){main{grid-template-columns:minmax(0,1.55fr) minmax(290px,1fr);grid-template-rows:minmax(0,1fr)}.stage{height:auto}}
 </style>
-<main>
+<main id="main">
 <section class="stage" id="stage">
   <video id="vid" playsinline muted autoplay></video>
   <div class="fit" id="camWrap" hidden><canvas id="cv" width="1280" height="720"></canvas></div>
   <div class="fit" id="boardWrap"><svg id="board" viewBox="-205 -205 410 410" aria-label="Bersaglio: tocca un settore per segnare la freccetta"></svg></div>
   <div class="chip" id="chip" hidden><i></i><span id="chipT">Pronto</span></div>
-  <div class="calbar" id="calbar" hidden><span>Trascina i punti gialli sul doppio 20, 6, 3 e 11 finché la griglia combacia.</span><button class="pri" id="calOk">Fatto</button></div>
+  <div class="calbar" id="calbar" hidden><span>Tutto il bersaglio deve stare nell'inquadratura. Trascina i punti gialli sul doppio 20, 6, 3 e 11 finché la griglia combacia.</span><button id="calCam">Cambia obiettivo</button><button class="pri" id="calOk">Fatto</button></div>
   <div class="toast" id="toast" hidden></div>
   <div class="start" id="start">
     <h2>Punta il telefono sul bersaglio</h2>
@@ -428,6 +429,36 @@ let calibrating=false,drag=-1,dragFrom=null,wake=null;
 async function lockScreen(){try{if('wakeLock' in navigator&&document.visibilityState==='visible')wake=await navigator.wakeLock.request('screen');}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(camOn&&document.visibilityState==='visible')lockScreen();});
 
+async function openStream(){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  const v={width:{ideal:1280},height:{ideal:720}};
+  if(S.camId)v.deviceId={exact:S.camId};else v.facingMode={ideal:'environment'};
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:v});}
+  catch(e){if(!S.camId)throw e;S.camId=null;save();return openStream();}
+  const ready=new Promise(r=>video.addEventListener('loadedmetadata',r,{once:true}));
+  video.srcObject=stream;
+  await ready;
+  try{await video.play();}catch(e){}
+  VW=video.videoWidth;VH=video.videoHeight;
+  cv.width=VW;cv.height=VH;
+  PW=Math.min(640,VW);PH=Math.round(PW*VH/VW);pcv.width=PW;pcv.height=PH;
+  prev=ref=null;
+}
+async function cycleCam(){
+  try{
+    const ds=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    if(ds.length<2){toast('C\'è un solo obiettivo disponibile');return;}
+    const cur=stream&&stream.getVideoTracks()[0].getSettings().deviceId;
+    const i=ds.findIndex(d=>d.deviceId===cur),nx=ds[(i+1)%ds.length];
+    S.camId=nx.deviceId;save();
+    await openStream();
+    Hb=homog(BP,S.cal);fitCal();
+    toast(nx.label||('Obiettivo '+((i+1)%ds.length+1)));
+  }catch(e){toast('Cambio obiettivo non riuscito');}
+}
+function fitCal(){$('camWrap').style.bottom=calibrating?$('calbar').offsetHeight+'px':'';}
+addEventListener('resize',fitCal);
+$('calCam').addEventListener('click',cycleCam);
 async function startCam(){
   say('');
   const err=$('camErr');err.textContent='';
@@ -435,13 +466,7 @@ async function startCam(){
     camFail('Da qui il browser non permette di usare la fotocamera. Apri questa pagina da un indirizzo https (per esempio GitHub Pages). Intanto puoi segnare a mano.');return;
   }
   try{
-    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
-    video.srcObject=stream;
-    await video.play();
-    await new Promise(r=>video.videoWidth?r():video.addEventListener('loadedmetadata',r,{once:true}));
-    VW=video.videoWidth;VH=video.videoHeight;
-    cv.width=VW;cv.height=VH;
-    PW=Math.min(640,VW);PH=Math.round(PW*VH/VW);pcv.width=PW;pcv.height=PH;
+    await openStream();
     camOn=true;
     $('start').hidden=true;$('boardWrap').hidden=true;$('camWrap').hidden=false;$('chip').hidden=false;
     $('hCam').textContent='Calibra';
@@ -465,7 +490,7 @@ function startCal(keep){
   calibrating=true;
   if(!S.cal){const k=.3*VH/VW;S.cal=[[.5,.2],[.5+k,.5],[.5,.8],[.5-k,.5]];}
   Hb=homog(BP,S.cal);
-  $('calbar').hidden=false;status();
+  $('calbar').hidden=false;$('main').classList.add('cal');fitCal();status();
 }
 function computeCal(){
   roi=null;Hb=Hi=null;
@@ -485,7 +510,7 @@ function computeCal(){
   roi=Int32Array.from(idx);prev=ref=null;
 }
 $('calOk').addEventListener('click',()=>{
-  calibrating=false;$('calbar').hidden=true;
+  calibrating=false;$('calbar').hidden=true;$('main').classList.remove('cal');fitCal();
   S.prior=null;computeCal();save();
   if(!roi||!roi.length){toast('Calibrazione non valida: riprova');startCal(true);return;}
   phase='throw';toast('Calibrato! Lancia quando vuoi');say('Pronto');status();
